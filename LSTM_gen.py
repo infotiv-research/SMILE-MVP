@@ -52,6 +52,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.image as mpimg
 from matplotlib.figure import Figure
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
 
 from scipy.signal import savgol_filter
 from sklearn.cluster import KMeans
@@ -60,6 +62,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
+import pickle
 
 try:
     import cv2
@@ -716,6 +719,9 @@ class GenWindow(QtWidgets.QMainWindow):
         self.exemplar_tid = None
         self.clicked_anchor = None
         self.anchor_mode = "entry"
+        self.anom_state = None       # last per-step analysis
+        self.anom_stats = {}         # per-route calibration {rid: {...}}
+        self._field_cache = {}       # VAE residual fields: (id(model), rid, G) -> (G,T,4)
         # BEV
         self.bev_img = None
         self.bev_img_ts = None
@@ -825,8 +831,9 @@ class GenWindow(QtWidgets.QMainWindow):
         left.addLayout(row5)
         root.addLayout(left, stretch=3)
 
-        # ---- right: data / training / files ----
-        right = QtWidgets.QVBoxLayout()
+        # ---- right: data / training / files (scrollable so the anomaly
+        right_host = QtWidgets.QWidget()
+        right = QtWidgets.QVBoxLayout(right_host)
 
         g_data = QtWidgets.QGroupBox("Data")
         f_data = QtWidgets.QFormLayout(g_data)
@@ -892,6 +899,65 @@ class GenWindow(QtWidgets.QMainWindow):
         f_train.addRow("", self.lbl_loss)
         right.addWidget(g_train)
 
+        g_anom = QtWidgets.QGroupBox("Anomaly detection (vs VAE residual field)")
+        f_anom = QtWidgets.QFormLayout(g_anom)
+        self.cb_anom = QtWidgets.QComboBox()
+        self.cb_anom.setToolTip("All trajectories in the loaded JSON; a tid is "
+                                "always scored against the route it belongs to.")
+        f_anom.addRow("Trajectory (all)", self.cb_anom)
+        self.spn_field_samples = QtWidgets.QSpinBox()
+        self.spn_field_samples.setRange(8, 256)
+        self.spn_field_samples.setSingleStep(8)
+        self.spn_field_samples.setValue(96)
+        self.spn_field_samples.setToolTip("G = residual sequences sampled from the "
+                                          "VAE prior to build the per-route "
+                                          "plausibility field (cached)")
+        f_anom.addRow("Field samples G", self.spn_field_samples)
+        self.spn_recon_samples = QtWidgets.QSpinBox()
+        self.spn_recon_samples.setRange(1, 32)
+        self.spn_recon_samples.setValue(8)
+        f_anom.addRow("Recon samples (overlay)", self.spn_recon_samples)
+        row_thr = QtWidgets.QHBoxLayout()
+        self.rb_thr_auto = QtWidgets.QRadioButton("auto: route p95 x")
+        self.rb_thr_man = QtWidgets.QRadioButton("manual")
+        self.rb_thr_auto.setChecked(True)
+        self.spn_thr_mult = QtWidgets.QDoubleSpinBox()
+        self.spn_thr_mult.setRange(0.5, 10.0)
+        self.spn_thr_mult.setSingleStep(0.1)
+        self.spn_thr_mult.setValue(1.0)
+        self.spn_thr_m = QtWidgets.QDoubleSpinBox()
+        self.spn_thr_m.setRange(0.5, 50.0)
+        self.spn_thr_m.setSingleStep(0.5)
+        self.spn_thr_m.setValue(5.0)
+        self.spn_thr_m.setToolTip("Manual threshold in Mahalanobis score units")
+        row_thr.addWidget(self.rb_thr_auto)
+        row_thr.addWidget(self.spn_thr_mult)
+        row_thr.addWidget(self.rb_thr_man)
+        row_thr.addWidget(self.spn_thr_m)
+        f_anom.addRow("Threshold", row_thr)
+        self.btn_detect = QtWidgets.QPushButton("Detect anomalies")
+        self.btn_detect.clicked.connect(self._detect_anomalies)
+        f_anom.addRow("", self.btn_detect)
+        self.btn_score_all = QtWidgets.QPushButton("Score all in route")
+        self.btn_score_all.clicked.connect(self._score_all_route)
+        f_anom.addRow("", self.btn_score_all)
+        self.fig_strip = Figure(figsize=(4, 3), dpi=100, tight_layout=True)
+        self.ax_strip_heat = self.fig_strip.add_subplot(211)
+        self.ax_strip_line = self.fig_strip.add_subplot(212)
+        self.canvas_strip = FigureCanvas(self.fig_strip)
+        self.canvas_strip.setMinimumSize(380, 260)   # never squashed away
+        f_anom.addRow("", self.canvas_strip)
+        self.tbl_anom = QtWidgets.QTableWidget(0, 5)
+        self.tbl_anom.setHorizontalHeaderLabels(
+            ["tid", "max score", "p95 score", "n_anom steps", "verdict"])
+        self.tbl_anom.horizontalHeader().setStretchLastSection(True)
+        self.tbl_anom.setMaximumHeight(150)
+        f_anom.addRow("", self.tbl_anom)
+        self.lbl_anom = QtWidgets.QLabel("no analysis yet")
+        self.lbl_anom.setWordWrap(True)
+        f_anom.addRow("Result", self.lbl_anom)
+        right.addWidget(g_anom)
+
         g_file = QtWidgets.QGroupBox("Model / export")
         f_file = QtWidgets.QFormLayout(g_file)
         self.btn_save = QtWidgets.QPushButton("Save model (.pt)")
@@ -909,7 +975,11 @@ class GenWindow(QtWidgets.QMainWindow):
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         right.addWidget(self.lbl_info, stretch=1)
-        root.addLayout(right, stretch=2)
+        scroll_right = QtWidgets.QScrollArea()
+        scroll_right.setWidget(right_host)
+        scroll_right.setWidgetResizable(True)
+        scroll_right.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        root.addWidget(scroll_right, stretch=2)
 
         self.setStatusBar(QtWidgets.QStatusBar(self))
         self.timer = QtCore.QTimer(self)
@@ -987,6 +1057,9 @@ class GenWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.dataset = None
             self.lbl_loss.setText(f"dataset error: {e}")
+        self._field_cache = {}
+        self.anom_stats = {}
+        self.anom_state = None
         self._enable_generation(False)
         self.sld_play.setValue(SEQ_LEN - 1)
         self._draw()
@@ -1030,6 +1103,278 @@ class GenWindow(QtWidgets.QMainWindow):
             idx = self.cb_route.findText(cur)
             self.cb_route.setCurrentIndex(max(0, idx))
         self._refresh_exemplar_combo()
+        self._refresh_anom_combo()
+
+    def _refresh_anom_combo(self):
+        """List ALL trajectories of the loaded JSON, tagged with their route.
+        A tid is always scored against the route it belongs to, so this combo
+        no longer depends on (or has to sync with) the route selection."""
+        cur = self.cb_anom.currentData()
+        self.cb_anom.blockSignals(True)
+        self.cb_anom.clear()
+        if self.route_info is not None:
+            routes = self.route_info["routes"]
+            for tid in sorted(self.trajs.keys()):
+                rid = self.tid2rid.get(tid)
+                if rid is not None and rid in routes:
+                    s, e = routes[rid]
+                    tag = f"E{s}\u2192E{e}"
+                else:
+                    tag = "unrouted"
+                self.cb_anom.addItem(f"tid {tid}  [{tag}]", int(tid))
+        self.cb_anom.blockSignals(False)
+        if self.cb_anom.count():
+            i = self.cb_anom.findData(int(cur)) if cur is not None else -1
+            self.cb_anom.setCurrentIndex(max(0, i))
+        self.anom_state = None
+        self._draw_anomaly_strip()
+
+
+    # ---------------- anomaly detection ----------------
+    def _resample_arc(self, arr):
+        d = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+        return np.r_[0.0, np.cumsum(d)]
+
+    def _scores_to_original(self, arr, dist):
+        """Interpolate resampled-grid error onto the original waypoints."""
+        s = self._resample_arc(arr)
+        total = float(s[-1])
+        if total < 1e-9:
+            return np.zeros(len(arr))
+        s_res = np.linspace(0.0, total, SEQ_LEN)
+        return np.interp(s, s_res, dist)
+
+    def _reconstruct(self, rid, arr, n_samples=1):
+        """Free-run VAE reconstruction (regenerates from the posterior, no
+        teacher forcing). Returns (recon (SEQ_LEN,2), orig_resampled (SEQ_LEN,2))."""
+        arr = np.asarray(arr, dtype=float)
+        rs = resample_polyline(arr, SEQ_LEN)
+        tpl = self.route_info["templates"][rid]
+        vel = np.gradient(rs, axis=0)
+        feat_np = np.concatenate([rs - tpl, vel], axis=1)
+        feat = torch.from_numpy(
+            ((feat_np - self.stats_mean) / self.stats_std).astype(np.float32)
+        ).unsqueeze(0).to(DEVICE)
+        recs = []
+        with torch.no_grad():
+            mu, logvar = self.model.encode(feat)
+            if n_samples <= 1:
+                zs = [mu]                                        # (1, L) MAP
+            else:
+                eps = torch.randn(n_samples, self.model.latent_dim, device=DEVICE)
+                zs = [mu + torch.exp(0.5 * logvar) * eps]        # (S, L)
+            for z in zs:
+                rid_b = torch.full((z.shape[0],), int(rid),
+                                   dtype=torch.long, device=DEVICE)
+                rec = self.model.generate(z, rid_b, SEQ_LEN, prefix=None)   # (B, T, F)
+                rec_np = rec.cpu().numpy()
+                rec_res = (rec_np * self.stats_std + self.stats_mean)[:, :, :2]
+                recs.append(tpl[None] + rec_res)                 # (B, T, 2)
+        recon = np.mean(np.concatenate(recs, axis=0), axis=0)    # (T, 2)
+        return recon, rs
+
+    # ---------------- anomaly detection (model-field based) ----------------
+    def _residual_field(self, rid, G):
+        """G residual feature sequences the trained VAE deems plausible for
+        route rid, sampled from the prior z ~ N(0, I). Shape (G, T, 4) =
+        [dx, dy, vx, vy], unstandardized (residuals relative to the template).
+        These are the 'realistic residual variations' the score is based on.
+        Cached per (model, rid, G)."""
+        key = (id(self.model), int(rid), int(G))
+        hit = self._field_cache.get(key)
+        if hit is not None:
+            return hit
+        G = int(G)
+        with torch.no_grad():
+            z = torch.randn(G, self.model.latent_dim, device=DEVICE)
+            rids_t = torch.full((G,), int(rid), dtype=torch.long, device=DEVICE)
+            gen = self.model.generate(z, rids_t, SEQ_LEN, prefix=None)   # (G,T,4)
+        field = gen.cpu().numpy() * self.stats_std + self.stats_mean
+        self._field_cache[key] = field
+        return field
+
+    def _score_against_field(self, rid, arr, field):
+        """Per-grid-step Mahalanobis distance of the trajectory's residual
+        features [dx, dy, vx, vy] from the VAE-generated field at the same arc
+        position. Returns (scores (SEQ_LEN,), resampled (SEQ_LEN, 2))."""
+        tpl = self.route_info["templates"][rid]
+        rs = resample_polyline(np.asarray(arr, dtype=float), SEQ_LEN)
+        vel = np.gradient(rs, axis=0)
+        obs = np.concatenate([rs - tpl, vel], axis=1)        # (T, 4)
+        G = field.shape[0]
+        mu = field.mean(axis=0)                              # (T, 4)
+        reg = 1e-4 * np.eye(4)
+        scores = np.empty(SEQ_LEN)
+        for t in range(SEQ_LEN):
+            X = field[:, t, :] - mu[t]
+            C = X.T @ X / max(1, G - 1) + reg
+            d = obs[t] - mu[t]
+            scores[t] = math.sqrt(max(0.0, float(d @ np.linalg.solve(C, d))))
+        return scores, rs
+
+    def _calibrate_route(self, rid, G):
+        """Baseline: distribution of per-trajectory MAX scores of the route's
+        own (normal) trajectories against the VAE residual field."""
+        field = self._residual_field(rid, G)
+        maxes = []
+        for tid, arr in self.route_info["members"][rid]:
+            sc, _ = self._score_against_field(rid, arr, field)
+            maxes.append(float(sc.max()))
+        if not maxes:
+            return {"p95": 0.0, "max": 0.0, "n": 0}
+        a = np.asarray(maxes)
+        return {"p95": float(np.percentile(a, 95)),
+                "max": float(a.max()),
+                "n": int(a.size)}
+
+    def _current_threshold(self, rid):
+        if self.rb_thr_auto.isChecked():
+            stat = self.anom_stats.get(int(rid)) if rid is not None else None
+            base = stat["p95"] if (stat is not None and stat["n"] > 0) else 5.0
+            return base * float(self.spn_thr_mult.value()), \
+                   f"auto: route p95 max-score {base:.2f} x {self.spn_thr_mult.value():.2f}"
+        return float(self.spn_thr_m.value()), "manual"
+
+    def _detect_anomalies(self):
+        if self.model is None:
+            QtWidgets.QMessageBox.information(self, "Anomaly", "Train or load a model first.")
+            return
+        tid = self.cb_anom.currentData()
+        if tid is None:
+            return
+        tid = int(tid)
+        rid = self.tid2rid.get(tid)
+        if rid is None:
+            QtWidgets.QMessageBox.information(
+                self, "Anomaly",
+                f"tid {tid} is not assigned to any route (its endpoints don't "
+                "match two distinct entries), so there is no template/residual "
+                "field to score it against. Re-run 'Load + discover routes' "
+                "(more entries / larger match radius) if it should be routed.")
+            return
+        sel_rid = self._current_rid()
+        self.setCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            G = int(self.spn_field_samples.value())
+            if rid not in self.anom_stats:
+                self.anom_stats[rid] = self._calibrate_route(rid, G)
+            stat = self.anom_stats[rid]
+            arr = self.trajs[tid]
+            field = self._residual_field(rid, G)
+            scores_grid, rs = self._score_against_field(rid, arr, field)
+            scores = self._scores_to_original(arr, scores_grid)
+            recon, _ = self._reconstruct(rid, arr, self.spn_recon_samples.value())
+            thr, thr_desc = self._current_threshold(rid)
+            anom_grid = scores_grid > thr
+            anom = scores > thr
+            s, e = self.route_info["routes"][rid]
+            i_max = int(np.argmax(scores_grid))
+            i_w = int(np.argmax(scores))
+            note = ("  [uses the selected route]" if sel_rid == rid
+                    else "  [scored on its own route, which differs from the "
+                         "currently selected one]")
+            self.anom_state = {
+                "rid": int(rid), "tid": tid, "arr": arr, "rs": rs,
+                "field": field, "recon": recon,
+                "scores": scores, "scores_grid": scores_grid,
+                "thr": float(thr), "anom": anom, "anom_grid": anom_grid,
+                "stat": stat,
+            }
+            verdict = ("ADMISSIBLE — all residual variations inside the VAE "
+                       f"field (max score {scores_grid.max():.2f} <= thr {thr:.2f})"
+                       if not anom_grid.any()
+                       else f"ANOMALOUS — {int(anom_grid.sum())}/{SEQ_LEN} grid steps "
+                            f"(and {int(anom.sum())}/{len(scores)} waypoints) outside "
+                            f"the VAE field (score > {thr:.2f})")
+            self.lbl_anom.setText(
+                f"tid {tid} | E{s}\u2192E{e}{note}\n"
+                f"calibration ({stat['n']} route trajs, max score each): "
+                f"p95={stat['p95']:.2f}, max={stat['max']:.2f}\n"
+                f"threshold = {thr:.2f} ({thr_desc}) | field: G={G} prior samples\n"
+                f"max score = {scores_grid.max():.2f} @ grid step {i_max} "
+                f"(waypoint {i_w} at {arr[i_w][0]:.2f}, {arr[i_w][1]:.2f})\n"
+                f"{verdict}")
+            self._draw()
+            self._draw_anomaly_strip()
+            self.statusBar().showMessage(
+                f"Anomaly: tid {tid} max score {scores_grid.max():.2f} "
+                f"(thr {thr:.2f}), {int(anom_grid.sum())} anomalous steps.", 8000)
+        except Exception:
+            QtWidgets.QMessageBox.critical(self, "Anomaly", traceback.format_exc())
+        finally:
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+
+    def _score_all_route(self):
+        if self.model is None:
+            QtWidgets.QMessageBox.information(self, "Anomaly", "Train or load a model first.")
+            return
+        rid = self._current_rid()
+        if rid is None:
+            return
+        self.setCursor(QtCore.Qt.CursorShape.WaitCursor)
+        rows = []
+        try:
+            G = int(self.spn_field_samples.value())
+            field = self._residual_field(rid, G)
+            if rid not in self.anom_stats:
+                self.anom_stats[rid] = self._calibrate_route(rid, G)
+            thr, _ = self._current_threshold(rid)
+            for tid, arr in self.route_info["members"][rid]:
+                sc, _ = self._score_against_field(rid, arr, field)
+                rows.append((int(tid), float(sc.max()),
+                             float(np.percentile(sc, 95)), int((sc > thr).sum())))
+            rows.sort(key=lambda r: -r[1])
+        except Exception:
+            QtWidgets.QMessageBox.critical(self, "Anomaly", traceback.format_exc())
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            return
+        self.tbl_anom.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            vals = [str(row[0]), f"{row[1]:.2f}", f"{row[2]:.2f}", str(row[3]),
+                    "ANOM" if row[3] else "ok"]
+            for c, v in enumerate(vals):
+                self.tbl_anom.setItem(r, c, QtWidgets.QTableWidgetItem(v))
+        self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        if rows:  # auto-analyze the worst trajectory on the map
+            i = self.cb_anom.findData(rows[0][0])
+            if i >= 0:
+                self.cb_anom.setCurrentIndex(i)
+                self._detect_anomalies()
+            s, e = self.route_info["routes"][rid]
+            self.statusBar().showMessage(
+                f"Scored {len(rows)} trajectories of E{s}\u2192E{e} "
+                f"(worst: tid {rows[0][0]}, max score {rows[0][1]:.2f})", 8000)
+
+    def _draw_anomaly_strip(self):
+        axh, axl = self.ax_strip_heat, self.ax_strip_line
+        axh.clear()
+        axl.clear()
+        st = self.anom_state
+        if st is None:
+            axl.set_title("no analysis yet")
+            self.canvas_strip.draw()
+            return
+        sc = st["scores_grid"]
+        n = len(sc)
+        vmax = max(float(st["thr"]) * 1.5, float(sc.max()), 1e-6)
+        axh.pcolormesh(np.arange(n + 1), [0.0, 1.0], sc[np.newaxis, :],
+                       cmap="magma", vmin=0.0, vmax=vmax, shading="flat")
+        axh.set_yticks([])
+        axh.set_xticks([])
+        axh.set_xlim(0, n)
+        axh.set_title("anomaly score (Mahalanobis vs VAE field)")
+        axl.plot(np.arange(n), sc, color="tab:blue", lw=1.2)
+        axl.axhline(st["thr"], color="red", ls="--", lw=1.2,
+                    label=f"threshold {st['thr']:.2f}")
+        if st["anom_grid"].any():
+            ai = np.where(st["anom_grid"])[0]
+            axl.fill_between(ai, st["thr"], sc[ai], color="red", alpha=0.4)
+            axl.scatter(ai, sc[ai], color="red", s=16, zorder=5)
+        axl.set_xlabel(f"resampled grid step (0..{SEQ_LEN - 1})")
+        axl.set_ylabel("score")
+        axl.legend(fontsize=7, loc="upper left")
+        self.canvas_strip.draw()
+
 
     def _refresh_exemplar_combo(self):
         cur = self.cb_exemplar.currentText()
@@ -1049,6 +1394,7 @@ class GenWindow(QtWidgets.QMainWindow):
         self.exemplar_tid = None
         self.anchor = None
         self._refresh_exemplar_combo()
+        self._refresh_anom_combo()
         self._enable_generation(self.model is not None)
         self._draw()
 
@@ -1467,6 +1813,49 @@ class GenWindow(QtWidgets.QMainWindow):
                 ax_, ay_ = V(self.anchor)
                 ax.scatter([ax_], [ay_], marker="*", s=180, c="yellow",
                            edgecolor="k", zorder=7, label="anchor")
+        # anomaly overlay: VAE field fan + score-colored observed line +
+        # deviation arrows at anomalous grid steps. Drawn for the analyzed
+        # trajectory's OWN route, independent of the currently selected one.
+        if self.anom_state is not None:
+            st = self.anom_state
+            atpl = self.route_info["templates"][st["rid"]]
+            # (a) fan of trajectories the model considers normal (field subset)
+            nfan = min(12, st["field"].shape[0])
+            for j in range(nfan):
+                p = np.array([V(xy) for xy in atpl + st["field"][j, :, :2]])
+                ax.plot(p[:, 0], p[:, 1], color="0.75", lw=0.6, alpha=0.35, zorder=2)
+            # (b) observed trajectory, line colored by per-waypoint score
+            a = st["arr"]
+            sc = st["scores"]
+            vmax = max(float(st["thr"]) * 1.5, float(sc.max()), 1e-6)
+            if len(a) >= 2:
+                segs = np.stack([a[:-1], a[1:]], axis=1)
+                lc = LineCollection(segs, cmap="coolwarm",
+                                    norm=Normalize(vmin=0.0, vmax=vmax))
+                lc.set_array((sc[:-1] + sc[1:]) / 2.0)
+                lc.set_linewidth(1.8)
+                ax.add_collection(lc)
+            # (c) model's best-guess reconstruction (dashed)
+            r = np.array([V(xy) for xy in st["recon"]])
+            ax.plot(r[:, 0], r[:, 1], color="cyan", ls="--", lw=1.6, zorder=4,
+                    label="MAP reconstruction")
+            # (d) deviation arrows at anomalous grid steps: template -> observed
+            if st["anom_grid"].any():
+                ai = np.where(st["anom_grid"])[0]
+                tp = np.array([V(xy) for xy in atpl])
+                rp = np.array([V(xy) for xy in st["rs"]])
+                for i in ai:
+                    ax.annotate("", xy=rp[i], xytext=tp[i],
+                                arrowprops=dict(arrowstyle="-|>", color="red",
+                                                lw=1.2, alpha=0.9),
+                                zorder=6)
+                ax.scatter(rp[ai, 0], rp[ai, 1], s=18, facecolors="none",
+                           edgecolors="red", linewidths=1.0, zorder=6,
+                           label="off VAE field (deviation)")
+            ax.plot([], [], color="0.75", lw=0.6, alpha=0.6,
+                    label="VAE field (normal variation)")
+            ax.plot([], [], color="tab:red", lw=1.8,
+                    label=f"tid {st['tid']} (color = score)")
         ax.legend(loc="best", fontsize=8)
         self.canvas_main.draw()
         self._update_play_label()
@@ -1517,6 +1906,8 @@ class GenWindow(QtWidgets.QMainWindow):
                              emb_dim=int(cfg["emb"])).to(DEVICE)
         self.model.load_state_dict(obj["model"])
         self.model.eval()
+        self._field_cache = {}
+        self.anom_stats = {}
         templates = {int(k): np.asarray(v, dtype=np.float64)
                      for k, v in obj["templates"].items()}
         routes = {int(k): (int(v[0]), int(v[1]))
