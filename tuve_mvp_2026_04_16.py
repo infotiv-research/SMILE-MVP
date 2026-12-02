@@ -1115,6 +1115,73 @@ TTC_FLIK_CFG = {
     "jump_s": 0.75,     # one-frame |Δttc| (finite-finite) that counts as a swing
     "max_jumps": 2,     # more swings/flips in the window => unstable
 }
+# ---- fast (vectorized) TTC scan ------------------------------------------
+# Exact by construction: SAT strict overlap for two rectangles is equivalent
+# to _boxes_intersect except at measure-zero exact-touching steps; those are
+# caught by the margin guard and by verifying the hit step with the original
+# predicate, then refining with the original bisection.  Default ON in
+# headless replay (precompute); set TUVE_TTC_FAST=1 to force on, =0 to force
+# the original loops.
+TTC_FAST_SCAN = (os.environ.get("TUVE_HEADLESS_REPLAY") == "1"
+                 or os.environ.get("TUVE_TTC_FAST") == "1")
+_AMBIGUOUS = object()          # "fast path cannot decide: run original"
+
+_TTC_GRID_CACHE = {}
+
+def _ttc_step_grid(horizon):
+    """The exact t values the original while-loop tests (same recurrence)."""
+    grid = _TTC_GRID_CACHE.get(horizon)
+    if grid is None:
+        out, t = [], 0.0
+        while t < horizon - 1e-9:
+            t += TTC_STEP_S
+            out.append(t)
+        grid = np.asarray(out, dtype=np.float64)
+        _TTC_GRID_CACHE[horizon] = grid
+    return grid
+
+
+def _forklift_sat_axes(obj):
+    """Forklift box axes/half-extents, mirroring _forklift_box() dimensions."""
+    w = float(obj.get("bbox_width", 0.0))
+    l = float(obj.get("bbox_length", 0.0))
+    if TTC_USE_CI95:
+        el, ew = uncertainty_bbox(obj["track_id"])
+        l += 2.0 * el
+        w += 2.0 * ew
+    a = np.deg2rad(float(obj.get("angle", 0.0)))
+    f1 = np.array([math.cos(a), math.sin(a)])
+    f2 = np.array([-math.sin(a), math.cos(a)])
+    return f1, f2, 0.5 * l, 0.5 * w
+
+
+def _sat_first_contact(robot_centers, robot_r1, robot_r2, T, fc, vel,
+                       hw_r, hl_r, f1, f2, hw_f, hl_f):
+    """Vectorized SAT over the step grid.  robot_centers/r1/r2: (n,2) per step.
+    Returns (first_contact_index or -1, ambiguous)."""
+    diff = robot_centers - (fc + vel * T[:, None])
+    d1 = np.einsum("ij,ij->i", diff, robot_r1)
+    d2 = np.einsum("ij,ij->i", diff, robot_r2)
+    df1 = diff @ f1
+    df2 = diff @ f2
+    # projected half-widths of EACH box on ALL FOUR SAT axes
+    r_on_f1 = hl_r * np.abs(robot_r1 @ f1) + hw_r * np.abs(robot_r2 @ f1)
+    r_on_f2 = hl_r * np.abs(robot_r1 @ f2) + hw_r * np.abs(robot_r2 @ f2)
+    f_on_r1 = hl_f * np.abs(robot_r1 @ f1) + hw_f * np.abs(robot_r2 @ f1)
+    f_on_r2 = hl_f * np.abs(robot_r1 @ f2) + hw_f * np.abs(robot_r2 @ f2)
+    Hr1 = hl_r + f_on_r1
+    Hr2 = hw_r + f_on_r2
+    Hf1 = hl_f + r_on_f1
+    Hf2 = hw_f + r_on_f2
+    contact = ((np.abs(d1) < Hr1) & (np.abs(d2) < Hr2)
+               & (np.abs(df1) < Hf1) & (np.abs(df2) < Hf2))
+    if contact.any():
+        return int(np.argmax(contact)), False
+    margin = min(float((Hr1 - np.abs(d1)).min()),
+                 float((Hr2 - np.abs(d2)).min()),
+                 float((Hf1 - np.abs(df1)).min()),
+                 float((Hf2 - np.abs(df2)).min()))
+    return (-1, True) if margin < 1e-9 else (-1, False)
 
 
 def _seg_ccw(a, b, c):
@@ -1284,9 +1351,9 @@ class MVPViewer(FigureCanvasQTAgg):
         self.failed_test = False
         self.evidence_log = deque(maxlen=10000)
         self.ttc_history = deque(maxlen=TTC_FLIK_CFG["window"])
-        # per-frame geometry memo (cleared in update_frame)
-        self._ttc_box_cache = {}     # (frame_idx, track_id) -> forklift box
-        self._robot_box_memo = None  # (frame_idx, x, y, wp_idx, path) -> robot box
+        self._ttc_box_cache = {}     
+        self._robot_box_memo = None  
+        self._ttc_pose_memo = None
 
         self.supervisor_manager = SupervisorManager()
         self.of_supervisor = OpticalFlowDetectionSupervisor()
@@ -1604,17 +1671,9 @@ class MVPViewer(FigureCanvasQTAgg):
             d_min = min(_point_seg_dist(np.asarray(p, dtype=float), e1, e2) for p in sub)
             if d_min - 25.0 > r_sum:
                 continue
-            t = t_entry
-            hit = None
-            while t <= t_exit + 1e-9:
-                pos, angle = _pose_along_route(route, d_entry + robot_speed * (t - t_entry), geo=geo)
-                if _boxes_intersect(
-                        make_rotated_bbox(pos[0], pos[1], AMR_FOOTPRINT_PX[0],
-                                          AMR_FOOTPRINT_PX[1], angle),
-                        fbox + vel * t):
-                    hit = (tid, round(float(t), 2))
-                    break
-                t += TTC_STEP_S
+            hit = self._entry_obj_collision(tid, obj, route, geo, d_entry,
+                                            t_entry, t_exit, robot_speed,
+                                            fbox, vel)
             if hit is not None:
                 info.update(reason="traversal_collision", blocking_track=hit[0],
                             block_time=hit[1])
@@ -1638,6 +1697,70 @@ class MVPViewer(FigureCanvasQTAgg):
                         return False, in_intersection, info
                     t += INTERSECTION_AREA_SAMPLE_S
         return True, in_intersection, info
+
+    def _entry_obj_collision(self, tid, obj, route, geo, d_entry, t_entry,
+                             t_exit, robot_speed, fbox, vel):
+        if TTC_FAST_SCAN:
+            hit = self._entry_obj_collision_fast(tid, obj, route, geo, d_entry,
+                                                 t_entry, t_exit, robot_speed,
+                                                 fbox, vel)
+            if hit is not _AMBIGUOUS:
+                return hit
+        return self._entry_obj_collision_original(tid, route, geo, d_entry,
+                                                  t_entry, t_exit, robot_speed,
+                                                  fbox, vel)
+
+    def _entry_obj_collision_original(self, tid, route, geo, d_entry, t_entry,
+                                      t_exit, robot_speed, fbox, vel):
+        t = t_entry
+        while t <= t_exit + 1e-9:
+            pos, angle = _pose_along_route(
+                route, d_entry + robot_speed * (t - t_entry), geo=geo)
+            if _boxes_intersect(
+                    make_rotated_bbox(pos[0], pos[1], AMR_FOOTPRINT_PX[0],
+                                      AMR_FOOTPRINT_PX[1], angle),
+                    fbox + vel * t):
+                return (tid, round(float(t), 2))
+            t += TTC_STEP_S
+        return None
+
+    def _entry_obj_collision_fast(self, tid, obj, route, geo, d_entry, t_entry,
+                                  t_exit, robot_speed, fbox, vel):
+        G = []
+        t = t_entry
+        while t <= t_exit + 1e-9:
+            G.append(t)
+            t += TTC_STEP_S
+        G = np.asarray(G, dtype=np.float64)
+        n = len(G)
+        centers = np.empty((n, 2), dtype=float)
+        r1 = np.empty((n, 2), dtype=float)
+        r2 = np.empty((n, 2), dtype=float)
+        for k in range(n):
+            pos, angle = _pose_along_route(
+                route, d_entry + robot_speed * (G[k] - t_entry), geo=geo)
+            centers[k] = pos
+            a = np.deg2rad(angle)
+            r1[k] = (math.cos(a), math.sin(a))
+            r2[k] = (-math.sin(a), math.cos(a))
+        hw_r, hl_r = 0.5 * AMR_FOOTPRINT_PX[0], 0.5 * AMR_FOOTPRINT_PX[1]
+        f1, f2, hl_f, hw_f = _forklift_sat_axes(obj)
+        fc = np.asarray(get_occ_center(obj), dtype=float)
+        k, ambiguous = _sat_first_contact(centers, r1, r2, G, fc, vel,
+                                          hw_r, hl_r, f1, f2, hw_f, hl_f)
+        if ambiguous:
+            return _AMBIGUOUS
+        if k < 0:
+            return None
+        t_hit = float(G[k])
+        pos, angle = _pose_along_route(
+            route, d_entry + robot_speed * (t_hit - t_entry), geo=geo)
+        if not _boxes_intersect(
+                make_rotated_bbox(pos[0], pos[1], AMR_FOOTPRINT_PX[0],
+                                  AMR_FOOTPRINT_PX[1], angle),
+                fbox + vel * t_hit):
+            return _AMBIGUOUS
+        return (tid, round(t_hit, 2))     # original reports the step time, not the bisection
 
     def evaluate_scene_risk(self, frame):
         # ---- per-object TTC, computed once per frame ----
@@ -1866,7 +1989,110 @@ class MVPViewer(FigureCanvasQTAgg):
             self._ttc_box_cache[key] = box
         return box
 
+    def _ttc_pose_pack(self):
+        """(route, geo, S, centers, r1, r2) for the TTC step grid, memoized
+        per frame/pose: shared by every object's scan within the frame."""
+        key = (self.frame_idx, self.agent_x, self.agent_y,
+               self.current_waypoint_idx, self.current_path_name)
+        memo = self._ttc_pose_memo
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        path = self._path()
+        if path is None or self.current_waypoint_idx >= len(path.waypoints):
+            self._ttc_pose_memo = (key, None)
+            return None
+        dt = self._frame_dt()
+        if dt is None:
+            self._ttc_pose_memo = (key, None)
+            return None
+        robot_speed = (path.speed * self.agent_speed_factor) / dt
+        route = ([np.array([self.agent_x, self.agent_y])]
+                 + [np.asarray(p, dtype=float) for p in
+                    path.waypoints[self.current_waypoint_idx:]])
+        geo = _route_geometry(route)
+        S = _ttc_step_grid(TTC_HORIZON_MAX)
+        n = len(S)
+        centers = np.empty((n, 2), dtype=float)
+        r1 = np.empty((n, 2), dtype=float)
+        r2 = np.empty((n, 2), dtype=float)
+        for k in range(n):
+            pos, angle = _pose_along_route(route, robot_speed * S[k], geo=geo)
+            centers[k] = pos
+            a = np.deg2rad(angle)
+            r1[k] = (math.cos(a), math.sin(a))
+            r2[k] = (-math.sin(a), math.cos(a))
+        pack = (route, geo, S, centers, r1, r2)
+        self._ttc_pose_memo = (key, pack)
+        return pack
+
     def compute_ttc(self, obj):
+        if TTC_FAST_SCAN:
+            r = self._compute_ttc_fast(obj)
+            if r is not _AMBIGUOUS:
+                return r
+        return self.compute_ttc_original(obj)
+
+    def _compute_ttc_fast(self, obj):
+        path = self._path()
+        if (path is None or self.current_waypoint_idx >= len(path.waypoints)
+                or len(tracks) < 2):
+            return _AMBIGUOUS
+        dt = self._frame_dt()
+        if dt is None:
+            return _AMBIGUOUS
+        robot_speed = (path.speed * self.agent_speed_factor) / dt
+        horizon = TTC_HORIZON_MAX
+
+        robot_box = self._robot_box()
+        forklift_box = self._cached_forklift_box(obj)
+        if _boxes_intersect(robot_box, forklift_box):
+            return 0.0
+
+        obj_vel = (np.asarray(obj.get("velocity_world", [0.0, 0.0]), dtype=float)
+                   * TTC_OBJ_VEL_SCALE)
+        pm = self._ttc_pose_pack()
+        if pm is None:
+            return _AMBIGUOUS
+        route, geo, S, centers, r1, r2 = pm
+        reach = robot_speed * horizon
+
+        cx, cy = get_occ_center(obj)
+        r_sum = (float(np.max(np.linalg.norm(robot_box - robot_box.mean(0), axis=1)))
+                 + float(np.max(np.linalg.norm(forklift_box - forklift_box.mean(0), axis=1))))
+        d_min = _route_min_dist(route, reach, (cx, cy))
+        if d_min - 10.0 - float(np.linalg.norm(obj_vel)) * horizon > r_sum:
+            return np.inf
+
+        hw_r, hl_r = 0.5 * AMR_FOOTPRINT_PX[0], 0.5 * AMR_FOOTPRINT_PX[1]
+        f1, f2, hl_f, hw_f = _forklift_sat_axes(obj)
+        fc = np.array([cx, cy]) 
+        k, ambiguous = _sat_first_contact(centers, r1, r2, S, fc, obj_vel,
+                                          hw_r, hl_r, f1, f2, hw_f, hl_f)
+        if ambiguous:
+            return _AMBIGUOUS
+        if k < 0:
+            return np.inf
+        t_hit = float(S[k])
+        pos, angle = _pose_along_route(route, robot_speed * t_hit, geo=geo)
+        if not _boxes_intersect(
+                make_rotated_bbox(pos[0], pos[1], AMR_FOOTPRINT_PX[0],
+                                  AMR_FOOTPRINT_PX[1], angle),
+                forklift_box + obj_vel * t_hit):
+            return _AMBIGUOUS                       # measure-zero: original decides
+        lo, hi = t_hit - TTC_STEP_S, t_hit          # original bisection, original boxes
+        for _ in range(7):
+            mid = 0.5 * (lo + hi)
+            pmid, amid = _pose_along_route(route, robot_speed * mid, geo=geo)
+            if _boxes_intersect(
+                    make_rotated_bbox(pmid[0], pmid[1], AMR_FOOTPRINT_PX[0],
+                                      AMR_FOOTPRINT_PX[1], amid),
+                    forklift_box + obj_vel * mid):
+                hi = mid
+            else:
+                lo = mid
+        return hi
+
+    def compute_ttc_original(self, obj):
         """Time-to-collision of the AMR footprint box against the forklift's
         bounding box, with the robot following its ACTUAL remaining path
         (waypoints included) - so a forklift ahead of an upcoming corner is
@@ -1931,6 +2157,74 @@ class MVPViewer(FigureCanvasQTAgg):
         return np.inf
 
     def compute_ttc_stationary(self, obj):
+        if TTC_FAST_SCAN:
+            r = self._compute_ttc_stationary_fast(obj)
+            if r is not _AMBIGUOUS:
+                return r
+        return self.compute_ttc_stationary_original(obj)
+
+    def _compute_ttc_stationary_fast(self, obj):
+        robot_box = self._robot_box()
+        forklift_box = self._cached_forklift_box(obj)
+        if _boxes_intersect(robot_box, forklift_box):
+            return 0.0
+        vel = (np.asarray(obj.get("velocity_world", [0.0, 0.0]), dtype=float)
+               * TTC_OBJ_VEL_SCALE)
+        v_norm = float(np.linalg.norm(vel))
+        if v_norm < 1e-9:
+            return np.inf
+        horizon = TTC_HORIZON_MAX
+        rc = robot_box.mean(0)
+        fc = forklift_box.mean(0)
+        r_sum = (float(np.max(np.linalg.norm(robot_box - rc, axis=1)))
+                 + float(np.max(np.linalg.norm(forklift_box - fc, axis=1))))
+        df0 = fc - rc
+        closing = float(np.dot(df0, vel))
+        if closing >= 0:
+            return np.inf
+        t_ca = min(horizon, -closing / (v_norm * v_norm))
+        d_ca = float(np.linalg.norm(df0 + vel * t_ca))
+        if d_ca - 10.0 > r_sum:
+            return np.inf
+
+        angle = 0.0
+        path = self._path()
+        if path is not None and self.current_waypoint_idx < len(path.waypoints):
+            tx, ty = path.waypoints[self.current_waypoint_idx]
+            angle = math.degrees(math.atan2(ty - self.agent_y, tx - self.agent_x))
+        a = np.deg2rad(angle)
+        r1 = np.array([math.cos(a), math.sin(a)])
+        r2 = np.array([-math.sin(a), math.cos(a)])
+        hw_r, hl_r = 0.5 * AMR_FOOTPRINT_PX[0], 0.5 * AMR_FOOTPRINT_PX[1]
+        f1, f2, hl_f, hw_f = _forklift_sat_axes(obj)
+
+        S = _ttc_step_grid(horizon)
+        n = len(S)
+        rc_sat = np.array([self.agent_x, self.agent_y])
+        cx, cy = get_occ_center(obj)
+        fc_sat = np.array([cx, cy])
+        k, ambiguous = _sat_first_contact(
+            np.broadcast_to(rc_sat, (n, 2)), np.broadcast_to(r1, (n, 2)),
+            np.broadcast_to(r2, (n, 2)), S, fc_sat, vel,
+            hw_r, hl_r, f1, f2, hw_f, hl_f)
+
+        if ambiguous:
+            return _AMBIGUOUS
+        if k < 0:
+            return np.inf
+        t_hit = float(S[k])
+        if not _boxes_intersect(robot_box, forklift_box + vel * t_hit):
+            return _AMBIGUOUS
+        lo, hi = t_hit - TTC_STEP_S, t_hit
+        for _ in range(7):
+            mid = 0.5 * (lo + hi)
+            if _boxes_intersect(robot_box, forklift_box + vel * mid):
+                hi = mid
+            else:
+                lo = mid
+        return hi
+
+    def compute_ttc_stationary_original(self, obj):
         """TTC assuming the AMR stays at its current pose: the time until
         the forklift's linear trajectory reaches the AMR footprint.  Catches
         forklifts arriving from behind or the side that the forward-route
@@ -2266,6 +2560,7 @@ class MVPViewer(FigureCanvasQTAgg):
         if idx != self.frame_idx:
             self._ttc_box_cache.clear()   # per-frame forklift-box memo
         self._robot_box_memo = None       # per-frame robot-box memo
+        self._ttc_pose_memo = None
         self.frame_idx = idx
         frame = tracks[idx]
         self.current_timestamp = frame["timestamp"]
